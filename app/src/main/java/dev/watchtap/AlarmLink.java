@@ -439,28 +439,15 @@ final class AlarmLink {
      * 不走 Prefs 的多路径猜测，避免跨 uid 读不到时静默回落到默认值。
      */
     static boolean syncEnabled() {
-        String v = readModulePref("alarmSync");
-        String l = readModulePref("alarmLink");
-        boolean sync = v == null || "true".equals(v);
-        boolean link = l == null || "true".equals(l);
-        return sync && link;
-    }
-
-    /**
-     * 读开关：走模块自己的 ContentProvider（它就跑在 OPPO 健康进程里），
-     * 不依赖 root，也不跨 uid 猜文件路径。
-     */
-    private static String readModulePref(String key) {
         try {
             Context c = sCtx;
-            if (c == null) return null;
+            if (c == null) return true;
             android.os.Bundle b = c.getContentResolver().call(
                     StateStore.URI, StateStore.METHOD_GET, null, null);
-            if (b == null) return null;
-            boolean v = b.getBoolean(key, true);
-            return v ? "true" : "false";
+            if (b == null) return true;
+            return b.getBoolean("alarmSync", true) && b.getBoolean("alarmLink", true);
         } catch (Throwable t) {
-            return null;
+            return true;
         }
     }
 
@@ -877,7 +864,11 @@ final class AlarmLink {
 
     /** BTClient 的混淆名随版本变化；只接受具有完整接收签名的候选。 */
     private static Class<?> inboundClass(ClassLoader cl) throws ClassNotFoundException {
-        for (String name : new String[]{"et.e", "xs.e"}) {
+        for (String name : new String[]{
+                "et.e", // OPPO 健康 6.11.7 / 6.11.10 / 6.11.11
+                "xs.e", // OPPO 健康 6.10.15
+                "com.heytap.health.devicemanager.btclient.BTClient",
+        }) {
             try {
                 Class<?> c = Class.forName(name, false, cl);
                 for (Method m : c.getDeclaredMethods()) {

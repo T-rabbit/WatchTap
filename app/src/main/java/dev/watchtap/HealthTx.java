@@ -27,36 +27,15 @@ final class HealthTx {
 
     private HealthTx() {}
 
-    /** 在 SEND hook 里调用，保存句柄。 */
+    /** 在 SEND hook 里调用，保存句柄（重连或切换设备时同步刷新）。 */
     static void capture(XposedInterface.Chain chain, Method sendMethod, int evIdx) {
-        AlarmLink.dbg("capture() entered, evIdx=" + evIdx);
         try {
-            if (sSender != null && sMac != null) {
-                AlarmLink.dbg("capture: already have mac=" + sMac);
-                return;
-            }
             Object self = null;
-            try { self = chain.getThisObject(); } catch (Throwable t) {
-                AlarmLink.dbg("capture: getThisObject threw " + t);
+            try { self = chain.getThisObject(); } catch (Throwable ignored) {
             }
-            AlarmLink.dbg("capture: self=" + (self == null ? "null" : self.getClass().getName()));
             // 参数位置按实际类型定位，不假设固定下标
             Object role = null;
             String mac = null;
-            Object ev = chain.getArg(evIdx);
-            // 诊断：打印每个参数的类型与摘要
-            try {
-                StringBuilder sb = new StringBuilder("args:");
-                for (int i = 0; i < 4; i++) {
-                    Object a = null;
-                    try { a = chain.getArg(i); } catch (Throwable ignored) {}
-                    sb.append(" [").append(i).append("]=")
-                      .append(a == null ? "null" : a.getClass().getSimpleName())
-                      .append("(").append(a == null ? "" : String.valueOf(a)).append(")");
-                }
-                AlarmLink.dbg(sb.toString());
-            } catch (Throwable ignored) {
-            }
             for (int i = 0; i < 4; i++) {
                 if (i == evIdx) continue;
                 Object a = null;
@@ -74,12 +53,17 @@ final class HealthTx {
                 }
             }
             if (mac == null) return;
+            boolean changed = sSender != self || !mac.equals(sMac) || sSendMethod != sendMethod;
             sSender = self;
             sRole = role;
             sMac = mac;
             sSendMethod = sendMethod;
-            sEventCls = chain.getArg(evIdx).getClass();
-            AlarmLink.dbg("HealthTx-OK-v2 mac=" + sMac);
+            Object ev = chain.getArg(evIdx);
+            if (ev != null) sEventCls = ev.getClass();
+            if (changed) {
+                AlarmLink.dbg("HealthTx ready mac=" + sMac
+                        + " sender=" + (self == null ? "null" : self.getClass().getName()));
+            }
         } catch (Throwable ignored) {
         }
     }

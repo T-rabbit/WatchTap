@@ -31,17 +31,17 @@ public class Main extends XposedModule {
 
     private static final String PKG = "com.heytap.health";
 
-    /** 手表→手机 全量消息入口候选（6.10.15 → 旧版本） */
+    /** 手表→手机 全量消息入口候选（6.11.11 / 6.11.7 → 旧版本） */
     private static final String[] CAPTURE_CLASSES = {
-            "et.e", // OPPO 健康 6.11.7
+            "et.e", // OPPO 健康 6.11.7 / 6.11.10 / 6.11.11
             "xs.e", // OPPO 健康 6.10.15
             "com.heytap.health.connect.rawapi.impl.listener.LM3Message$mMessageCallback$1",
             "com.heytap.health.devicemanager.btclient.BTClient",
     };
 
-    /** SleepModeManager 候选（6.10.15 → 旧版本） */
+    /** SleepModeManager 候选（6.11.11 / 6.11.7 → 旧版本） */
     private static final String[] SLEEP_MGR_CLASSES = {
-            "com.heytap.device.sleep.o", // 6.11.7
+            "com.heytap.device.sleep.o", // 6.11.7 / 6.11.10 / 6.11.11
             "com.heytap.device.sleep.n", // 6.10.15
             "com.heytap.device.sleep.SleepModeManager",
     };

@@ -103,18 +103,6 @@ final class Capture {
 
     /** 记一条报文。dir: RECV / SEND。 */
     static void frame(String dir, int sid, int cid, int len, int encrypt, String hex) {
-        if (!sReported) {
-            sReported = true;
-            // 用最原始的方式留痕：直接写文件，不依赖 Logs / provider
-            try {
-                Context c0 = ctx();
-                if (c0 != null) {
-                    File d0 = dayDir(c0);
-                    append(d0, "meta.log", "frame() 首次被调用, enabled=" + enabled() + "\n");
-                }
-            } catch (Throwable ignored) {
-            }
-        }
         boolean on = enabled();
         if (!sReported) {
             sReported = true;

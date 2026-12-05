@@ -213,22 +213,23 @@ final class State {
     static boolean mutePref() {
         Context c = ctx();
         // hook 进程跨 uid 读不到模块 App 的 prefs 文件（实测），
-        // 所以统一走模块自己的 ContentProvider；provider 不在时再退回文件读取。
-        Boolean mute = readPrefFromProvider(c, Prefs.K_MUTE);
-        Boolean notify = readPrefFromProvider(c, Prefs.K_NOTIFY);
+        // 所以统一走模块自己的 ContentProvider（一次 IPC 取全）；provider 不在时再退回文件读取。
+        Bundle b = readPrefsFromProvider(c);
+        Boolean mute = (b != null && b.containsKey(Prefs.K_MUTE))
+                ? b.getBoolean(Prefs.K_MUTE, false) : null;
+        Boolean notify = (b != null && b.containsKey(Prefs.K_NOTIFY))
+                ? b.getBoolean(Prefs.K_NOTIFY, false) : null;
         sMutePref = mute != null ? mute : Prefs.getBool(c, Prefs.K_MUTE, false);
         sNotifyPref = notify != null ? notify : Prefs.getBool(c, Prefs.K_NOTIFY, false);
         return sMutePref;
     }
 
-    /** 从模块 provider 读一个布尔偏好，读不到返回 null。 */
-    private static Boolean readPrefFromProvider(Context c, String key) {
+    /** 从模块 provider 一次读取全部偏好，读不到返回 null。 */
+    private static Bundle readPrefsFromProvider(Context c) {
         if (c == null) return null;
         try {
-            android.os.Bundle b = c.getContentResolver().call(
+            return c.getContentResolver().call(
                     StateStore.URI, StateStore.METHOD_GET, null, null);
-            if (b == null || !b.containsKey(key)) return null;
-            return b.getBoolean(key, false);
         } catch (Throwable t) {
             return null;
         }

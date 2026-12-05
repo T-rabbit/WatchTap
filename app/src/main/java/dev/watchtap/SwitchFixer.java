@@ -98,7 +98,7 @@ final class SwitchFixer {
                 if (m.getParameterCount() != 0) continue;
                 if (m.getReturnType() != boolean.class) continue;
                 String n = m.getName();
-                // 6.11.7: H0()；6.10.15: D0()。均已核对 SDK >= 30 + v.g() 判据。
+                // 6.11.11 / 6.11.10 / 6.11.7: H0()；6.10.15: D0()。均已核对 SDK >= 30 + v.g() 判据。
                 if (!"H0".equals(n) && !"D0".equals(n)
                         && !"isPhoneSupportZenModeLinkage".equals(n)) continue;
 

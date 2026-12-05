@@ -305,7 +305,7 @@ public class MainActivity extends Activity {
         LinearLayout support = panel(WatchUi.SURFACE);
         panelLabel(support, "shield", "兼容与修复", WatchUi.ACCENT);
         support.addView(text("OPPO 健康", 20, WatchUi.TEXT, true));
-        support.addView(text("6.11.7 / 6.10.15", 13, WatchUi.SECONDARY, false), lp(0, dp(6), 0, dp(14)));
+        support.addView(text("6.11.11 / 6.11.7 / 6.10.15", 13, WatchUi.SECONDARY, false), lp(0, dp(6), 0, dp(14)));
         TextView fix = text("找不到「睡眠模式联动手机免打扰」？修复后会重启 OPPO 健康，再到它的设置里开启联动。", 12, WatchUi.SECONDARY, false);
         fix.setLineSpacing(dp(4), 1f);
         support.addView(fix);

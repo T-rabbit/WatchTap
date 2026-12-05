@@ -1,656 +1,321 @@
 # WatchTap
 
-一个 LSPosed 模块：拦截 **OPPO 健康（com.heytap.health）** 与 **OPPO Watch** 之间的全部蓝牙消息，并在 HyperOS 上打通「手表睡眠模式 → 手机免打扰」联动。
+一个基于 **libxposed API 102** 的 LSPosed 模块，面向非 ColorOS（实测 HyperOS / Android 15–17）设备上的 **OPPO 健康（`com.heytap.health`）+ OPPO Watch** 生态：
 
-基于 **libxposed API 102**，适配 Android 17 / HyperOS 4.0。
+- 打通 **手表睡眠模式 → 手机免打扰** 自动联动
+- 补齐 **手机闹钟 ↔ 手表双向联动**（响铃推送、手表端关闭 / 推迟 5 分钟）
+- 支持 **手表心率按需拉取** 与 **全量蓝牙 BLE 报文抓包分析**
 
 ---
 
-## 功能
+## 目录
+
+- [功能一览](#功能一览)
+- [安装与配置](#安装与配置)
+- [OPPO 健康版本适配矩阵](#oppo-健康版本适配矩阵)
+- [核心工作原理](#核心工作原理)
+- [蓝牙协议与逆向实测结论](#蓝牙协议与逆向实测结论)
+- [排查与调试](#排查与调试)
+- [从源码构建](#从源码构建)
+- [项目结构](#项目结构)
+- [已知限制与免责声明](#已知限制与免责声明)
+
+---
+
+## 功能一览
 
 | 功能 | 说明 |
 |---|---|
-| **实时监控** | 手表睡眠模式 / 勿扰状态 / 生理睡眠，每秒刷新 |
-| **自动联动** | 手表进入睡眠模式 → 手机自动开启勿扰（仅放行闹钟） |
-| **手机闹钟联动** | 手机闹钟响 → 手表提醒；手表关闭/推迟 → 同步操作手机闹钟 |
-| **通知其他应用** | 睡眠模式切换时发一条安静通知，供 Tasker / MacroDroid 捕获 |
-| **手动控制** | UI 一键切换勿扰 + 写路径诊断 |
-| **全链路日志** | logcat + 文件 + UI 三通道，功能触发均有记录 |
+| **状态总览** | 实时展示手表睡眠模式、手机勿扰状态、生理睡眠状态与最近上报时间；超过 5 分钟未更新会标橙提示「上次记录」 |
+| **睡眠模式联动勿扰** | 手表进入睡眠模式 → 手机自动开启勿扰（`INTERRUPTION_FILTER_ALARMS`，仅放行闹钟）；支持「同步静音」开关 |
+| **联动开关显示修复** | 绕过 ColorOS ROM 检测，在非 ColorOS 手机上恢复 OPPO 健康「睡眠模式联动手机免打扰」设置项可见性 |
+| **手机闹钟双向联动** | 手机响铃即时推送到手表；手表点「关闭」或「推迟（5 分钟）」直接操作 HyperOS 系统时钟原生闹钟 |
+| **心率按需拉取** | 通过复用 OPPO 健康发送通道手动触发心率同步（`sid=5, cid=12`），展示最新值、区间与点数 |
+| **自动化通知** | 睡眠模式切换时由宿主进程发出安静通知（低重要级通道），便于 Tasker / MacroDroid 等自动化工具触发 |
+| **离线报文采集** | 可按需开关全量收发报文录制，按日存储、单文件 32MB 自动切分且不主动删除 |
+| **诊断与更新** | 内置勿扰写入三路径诊断、运行详情、操作日志折叠查看与 GitHub Release 检查更新 |
 
-### 手机闹钟联动（v2.21.0）
+### 三页原生界面（v2.23.0+）
 
-```
-手机闹钟响
-  系统时钟进程 AlarmService.onStartCommand 收到 ALARM_ALERT
-    ↓ sendBroadcast(dev.watchtap.ALARM_FIRED)      ← 约 7ms
-  OPPO 健康进程 → 推送到手表（带「关闭」「推迟」按钮）
-
-手表点「关闭」
-  → 时钟原生关闭：stopAlarmKlaxon + clearAlarmAlertNotification + stopService
-  → 闹钟从列表移除（一次性闹钟正常结束）
-
-手表点「推迟」
-  → 时钟原生 snooze：AlarmHelper.snoozeAlarm(ctx, alarm, 5)
-  → 手机闹钟推后 5 分钟，时钟 App 内显示「已推迟」，原闹钟保留
-```
-
-关键设计：
-
-- **不使用代理闹钟** —— 模块注入在系统时钟进程内，直接捕获真实响铃事件，
-  系统里始终只有时钟自己的那一个闹钟
-- **推迟走原生机制** —— 不用自建 `AlarmManager` 闹钟，因此时钟 App 里能看到
-  这条闹钟处于「已推迟」状态（依赖 `saveSnoozeAlert` 写入的 snooze 记录）
-- **推迟固定 5 分钟** —— `snoozeAlarm` 第三个参数单位是**分钟**（内部 ×1000 再 ×60），
-  与手表端显示一致
-- **按响铃周期去重** —— 每次 `ALARM_ALERT` 开一个新周期，同周期只接受一次动作，
-  避免手表重发或多进程重复导致闹钟被连续推后
-
-作用域：`com.heytap.health` + `com.android.deskclock`
-
-### ⚠️ 为什么不能借用小米运动健康的通道
-
-它的 console 通道确实能关闹钟（`IAlarmConsoleV1Callback.dismiss(int)`），但：
-
-1. 装上并绑定后，时钟会把响铃交给 wearable 侧，**手机不再本机响铃**
-2. 时钟里 `AdditionUtil.HEALTH_PKG_NAME` 编译期写死 `"com.mi.health"`，
-   OPPO 健康无法顶替
-3. 目标服务受 `com.mi.fitness.permission.CONSOLE_ALARM_RECEIVE` 签名权限保护
-
-因此最终采用「注入系统时钟」方案，不依赖任何第三方 App。
-
-### 界面
-
-v2.23.0 使用深色背景、薄荷绿强调色与原生卡片布局，底部导航分为三个页面：
+采用深色背景、薄荷绿强调色与原生卡片布局，窄屏与大字体下自动纵向排布：
 
 | 页面 | 内容 |
-|------|------|
-| **总览** | 手表睡眠模式、手机勿扰、生理睡眠与最近上报时间；心率数据和手动「上报一次」；勿扰权限提示与切换入口 |
-| **联动** | 手机闹钟同步、同步静音、通知其他应用；独立分组的抓包开关 |
-| **工具** | 兼容性修复、刷新状态、勿扰诊断；可展开的运行详情与日志；检查更新和版本信息 |
-
-窄屏和大字体下，状态卡片会改为纵向排列，页面内容可滚动。原有按钮、四个开关及其保存与同步逻辑保持不变。
-
-睡眠模式超过 5 分钟没更新时，副标题变橙色并显示「上次记录」，明确区分实时值与历史值。
+|---|---|
+| **总览** | 手表睡眠模式、手机勿扰、生理睡眠、最近上报时间；手表心率与「上报一次」；勿扰权限引导与手动切换 |
+| **联动** | 手机闹钟同步、同步静音、通知其他应用、报文采集开关 |
+| **工具** | 兼容版本展示与开关修复、刷新状态、勿扰写入诊断、可展开运行详情与操作日志、检查更新 |
 
 ---
 
-## 一、抓包
+## 安装与配置
 
-### 唯一的 hook 点
+### 环境要求
 
-```java
-com.heytap.health.devicemanager.btclient.BTClient
-    .onMessageReceived(String mac, MessageEvent event)
-```
+- Android 12+（`minSdk = 31`，`targetSdk = 34`）
+- LSPosed（支持 libxposed API 102，实测 LSPosed 2.2.1）
+- 已安装 OPPO 健康（`com.heytap.health`）
+- 实测设备：OPPO Watch X2 + HyperOS 4.0（Android 17）
 
-这是 App 内**所有**手表消息的唯一入口，内部再分发到两条路径：
+### 1. 安装模块
 
-```java
-onMessageReceived(mac, event)
-  ├─ dispatchMsgResponse(mac, event)   // call 请求的回包
-  └─ dispatchToListener(mac, event)    // 主动推送
-```
-
-hook 这一处 = 100% 覆盖，不需要 hook 几十个 `MsgProcessor`。
-
-### 输出
-
-```
-adb pull /sdcard/Android/data/com.heytap.health/files/watchtap.log
-```
-
-格式：
-
-```
-sid=1 cid=0x23 len=16 mac=4C:92:D2:C3:F0:78 hex=08021801200128013206e87eef0576f4
-SEND sid=5 cid=0xcc len=0 hex=
-GATE linkagePhoneZenMode called: enable=true time=1793207121
-```
-
-- 不带 `SEND` 前缀 = **手表 → 手机**
-- `SEND` 前缀 = **手机 → 手表**
-
-也可以实时看：
+从 [Releases](https://github.com/T-rabbit/WatchTap/releases) 下载最新 `WatchTap-v*.apk` 并安装（沿用固定签名 `e9f5acff…`，旧版可直接覆盖安装）：
 
 ```bash
-adb logcat -s WatchTap
+adb install -r WatchTap-v2.24.0.apk
 ```
 
-> 部分 HyperOS 设备限制 logcat 读取，此时以文件为准。
+### 2. 启用模块并勾选作用域
+
+**作用域必须同时勾选两个应用**：
+
+- `com.heytap.health`（OPPO 健康）
+- `com.android.deskclock`（系统时钟，用于手机闹钟联动）
+
+**GUI 方式**：LSPosed 管理器 → 模块 → 启用 WatchTap → 勾选上述两个作用域 → **重启设备**（首次添加 `com.android.deskclock` 作用域后需重启生效）。
+
+**命令行方式**（LSPosed 自带 `lspctl`）：
+
+```bash
+adb shell su -c "lspctl module enable --user=0 dev.watchtap"
+adb shell su -c "lspctl scope add --user=0 dev.watchtap com.heytap.health"
+adb shell su -c "lspctl scope add --user=0 dev.watchtap com.android.deskclock"
+```
+
+### 3. 授予勿扰权限并开启联动开关
+
+1. 授予 WatchTap 勿扰访问权限（App 首页顶部未授权时也会出现红色引导条）：
+   ```bash
+   adb shell cmd notification allow_dnd dev.watchtap
+   ```
+   或前往 **系统设置 → 通知 → 勿扰权限访问 → 勾选 WatchTap**。
+2. 打开 WatchTap → **工具 → 修复联动开关显示**（若需要），随后打开 OPPO 健康 → **设备 → 睡眠设置**，打开 **「睡眠模式联动手机免打扰」**。
+
+验证系统勿扰状态：
+
+```bash
+adb shell settings get global zen_mode   # 0=关, 3=仅闹钟
+```
 
 ---
 
-## 二、睡眠联动与勿扰控制
+## OPPO 健康版本适配矩阵
 
-### 设计决策：模块自己控制勿扰
+所有核心 Hook 均采用「候选类名 + 方法签名校验 + 报文实例去重」策略，**向后兼容旧版本**：
 
-**没有**沿用 hook OPPO 健康 ColorOS 私有写入路径的做法。原因：
-
-```
-App 的 changePhoneDND()
-  └─ if (isFromColorOS15())
-       ├─ true  → OPlusNotificationUtils.setZenMode()
-       │           └─ new android.app.OplusNotificationManager()  ← 类不存在
-       └─ false → NotificationManagerNative.setZenMode()
-                   └─ Epona 反射系统私有接口  ← HyperOS 上失败
-```
-
-实测在 HyperOS 上，`isFromColorOS15()` 返回 false，走后者，异常被 App 自己
-catch 掉，日志只有 `Change phone zenMode error=`，`zen_mode` 始终不变。
-
-**所以改为模块直接调标准 Android API**：
-
-```java
-NotificationManager.setInterruptionFilter(INTERRUPTION_FILTER_ALARMS)
-```
-
-### 为什么用 ALARMS 而不是 NONE
-
-| 过滤器 | 值 | zen_mode | 效果 |
+| Hook 目标 | 6.11.11 / 6.11.10 / 6.11.7 | 6.10.15 | 更早未混淆版 |
 |---|---|---|---|
-| `INTERRUPTION_FILTER_ALL` | 1 | 0 | 关闭 |
-| `INTERRUPTION_FILTER_PRIORITY` | 2 | 1 | 仅优先联系人 |
-| `INTERRUPTION_FILTER_NONE` | 4 | 2 | **完全静音，闹钟也不响** |
-| `INTERRUPTION_FILTER_ALARMS` | 5 | 3 | **仅闹钟，其余静音** ← 用这个 |
+| **手表睡眠模式** | `com.heytap.device.sleep.o#c(SleepModelSettings)` | `com.heytap.device.sleep.n#c(SleepModelSettings)` | `SleepModeManager#onReceiveDeviceSleepModeData` |
+| **全量入站消息** | `et.e#onMessageReceived(String, MessageEvent)` | `xs.e#onMessageReceived(String, MessageEvent)` | `BTClient#onMessageReceived` |
+| **入站兜底** | `LM3Message$mMessageCallback$1#onMessageEvent` | 同左 | 同左 |
+| **生理睡眠状态** | 报文 `sid=5, cid=0x20`（`f3`: `1`→睡眠 / `2`→清醒） | 同左 | `SleepStateRepository#reportSleepState` |
+| **联动开关可见性** | `SleepDataServiceImpl#H0()Z` | `SleepDataServiceImpl#D0()Z` | `isPhoneSupportZenModeLinkage()` |
+| **ROM 版本判据** | `com.heytap.health.base.app.v#g()I` | 同左 | `SystemUtils#getRomVersionCode()` |
+| **闹钟控制器** | `com.heytap.wearable.watch.clock.manager.d`（`alarmClockRing` / `dismissClock` / `snoozeClock`） | 同左 | 同左 |
+| **主动发送通道** | `com.heytap.health.devicemanager.client.impl.multiple.k#h(role, mac, MessageEvent, cb)` | 同左 | 同左 |
+| **手表闹钟回传** | `com.heytap.wearable.watch.export.ClockSyncHandler#onMessageReceived` | 同左 | 同左 |
 
-### ⚠️ targetSdk 必须是 34
+> 最新已核对构建：OPPO 健康 **`6.11.11_ef2b993_261127`**（`versionCode = 6111100`，官方应用内升级通道发布）。
 
-**这是勿扰切不动的根因。**
+---
 
-Android 15（API 35）起，targetSdk ≥ 35 的应用调用 `setInterruptionFilter` 时，
-系统会自动转换成 `AutomaticZenRule`——写的是「应用自己的勿扰规则」，不是全局勿扰。
+## 核心工作原理
 
-表现很有迷惑性：
+### 1. 睡眠模式 → 手机免打扰联动
 
-- 权限已授予 ✓
-- 调用不抛异常 ✓
-- 但 `Settings.Global.zen_mode` 始终不变 ✗
+OPPO 健康原版 `changePhoneDND()` 依赖 ColorOS 私有类 `android.app.OplusNotificationManager` 或 Epona 反射私有接口，在 HyperOS 上会静默失败。WatchTap 改为由模块自主控制勿扰：
 
-所以 `build.gradle` 和 `build_apk.sh` 里都固定 `targetSdk = 34`。
-
-### 三条写入路径 + 结果复核
-
-即便 targetSdk 正确，不同 ROM 对第三方写全局勿扰的限制也不同。
-所以按优先级依次尝试，每步都用 `zen_mode` 复核：
-
-```
-[path1] NotificationManager.setZenMode(int, Uri, String)          反射
-[path2] INotificationManager.setZenMode(String, int, Uri, String) 更底层
-[path3] setInterruptionFilter                                     兜底
-```
-
-判断成功**以 zen_mode 实际变化为准**，不看方法返回值。
-
-如果三条都失败，点 UI 上的「诊断勿扰写入」，会逐条测试并弹窗显示每步结果。
-
-### 跨进程架构
-
-```
-┌─────────────────────────────┐
-│ com.heytap.health（hook 进程）│
-│  ├ 采集心率/睡眠/睡眠模式      │
-│  └ State.push() ─────────┐   │
-└──────────────────────────┼───┘
-                           │ ContentResolver.call()
-                           ▼
-┌─────────────────────────────┐
-│ dev.watchtap（本模块进程）    │
-│  ├ StateStore  存状态        │
-│  ├ Dnd         写勿扰 ←有权限 │
-│  └ MainActivity 读状态显示   │
-└─────────────────────────────┘
+```text
+手表进入/退出睡眠模式
+  ↓
+SleepModeManager#c(SleepModelSettings)  /  消息层 cid=0xcc,0x49
+  ↓
+State.setSleepMode(on, ts, fromPush=true)
+  ├─ push() → ContentProvider (StateStore) 更新 UI 状态
+  ├─ DirectDnd.set(on, mute)   ← 宿主进程内直接生效，不依赖模块进程存活
+  └─ WatchNotify.send(ctx, on) ← 可选发送低打扰通知给自动化软件
 ```
 
-**关键点：勿扰写入必须在模块自己的进程执行。**
+关键设计约束：
 
-hook 进程的身份是 `com.heytap.health`，它没有 `ACCESS_NOTIFICATION_POLICY`
-权限；而模块进程有。所以 `State.autoDnd()` 不直接写，而是通过
-`StateStore.METHOD_TOGGLE_DND` 请求 provider 代写。
+- **`targetSdk` 必须固定为 `34`**：从 Android 15（API 35）开始，`targetSdk >= 35` 的应用调用 `setInterruptionFilter()` 会被系统降级为应用私有 `AutomaticZenRule`，不会修改全局 `Settings.Global.zen_mode`。
+- **使用 `INTERRUPTION_FILTER_ALARMS`（`zen_mode = 3`）而非 `NONE`**：静音通知与来电，但确保手机闹钟正常响铃。
+- **勿扰写入三路径 + 实际值复核**（[Dnd.java](app/src/main/java/dev/watchtap/Dnd.java)）：依次尝试 `NotificationManager.setZenMode` → `INotificationManager.setZenMode` → `setInterruptionFilter`，以 `zen_mode` 实际变化为准。
+- **开关可见性修复的坑**（[SwitchFixer.java](app/src/main/java/dev/watchtap/SwitchFixer.java)）：只拦截 `SleepDataServiceImpl#H0()` 和 `v#g()` 返回 ColorOS 15（`15`），**绝不能伪造 `isOppoBrand() = true`**，否则 `OPlusDeviceUtils.isFromColorOS14()` 会无 `try/catch` 直接访问不存在的 `com.oplus.os.OplusBuild$VERSION` 导致崩溃。
 
-### 权限
+### 2. 手机闹钟 ↔ 手表双向联动
 
-必须授予勿扰权限，否则 `setInterruptionFilter` 抛 `SecurityException`：
+原版 OPPO 健康仅监听 ColorOS 平台闹钟服务 `com.coloros.alarmclock`，在 HyperOS 上整条链路断开。
+
+```text
+手机闹钟响铃
+  系统时钟进程 AlarmService.onStartCommand 收到 ALARM_ALERT
+    ↓ sendBroadcast(dev.watchtap.ALARM_FIRED)      ← 约 7ms
+  OPPO 健康进程 (AlarmLink)
+    ↓ 构造 PlatformClockInfo → 反射调用 d#alarmClockRing(info)
+  手表弹出闹钟提醒（带「关闭」「推迟」按钮）
+
+手表点「关闭」(sid=10, cid=24)
+  → 广播到时钟进程 (ClockChannel)
+  → stopAlarmKlaxon + clearAlarmAlertNotification + stopService
+
+手表点「推迟」(sid=10, cid=25)
+  → 广播到时钟进程 (ClockChannel)
+  → AlarmHelper.snoozeAlarm(ctx, alarm, 5)（原生 5 分钟推迟，时钟 App 显示「已推迟」）
+```
+
+- **不创建代理闹钟**：直接注入系统时钟捕获真实响铃，避免双闹钟冲突；并按响铃周期去重。
+- **为什么不借用小米运动健康通道**：小米运动健康接管后手机本机不再响铃，且时钟内部硬编码了包名 `"com.mi.health"` 与签名级权限 `com.mi.fitness.permission.CONSOLE_ALARM_RECEIVE`。
+
+### 3. 心率按需拉取与报文采集
+
+- **发送句柄复用**（[HealthTx.java](app/src/main/java/dev/watchtap/HealthTx.java)）：拦截 `multiple.k#h(...)` 捕获真实 `sender`、`role`、`mac`（重连或切换手表时自动刷新），使用三参 `MessageEvent(sid, cid, payload)` 构造器保留默认蓝牙传输通道（四参第三位是 `transport`，不可误传加密标志）。
+- **心率协议**（[HeartRate.java](app/src/main/java/dev/watchtap/HeartRate.java)）：
+  - 请求 `SEND sid=5, cid=12`：`08 <start_ts varint> 10 <end_ts varint>`
+  - 响应 `RECV sid=5, cid=12`：`f2=基准时间戳`，`repeated f4={f1=相对秒, f2=bpm, f3=flag}`
+- **离线报文采集**（[Capture.java](app/src/main/java/dev/watchtap/Capture.java)）：由 UI 开关（经 `watchtap_prefs.txt`）或标记文件 `capture_on` 触发，输出至 `/sdcard/Android/data/com.heytap.health/files/capture/<yyyyMMdd>/frame.log` 与 `meta.log`，超过 32MB 自动轮转切分。
+
+---
+
+## 蓝牙协议与逆向实测结论
+
+以下结论均基于真机抓包与字节码反编译实测得出：
+
+1. **手表手动切换睡眠模式不会主动推包**
+   清空日志后在手表上切换睡眠模式并观察 35 秒，仅收到 4 条 `sid=2` 心跳，发送 0 条。App 仅在**蓝牙建连**或**修改睡眠设置项**时读取一次状态，无周期轮询。
+2. **握手与能力清单与手机 ROM 品牌无关**
+   握手包（`sid=1, cid=0x7`）仅包含手表自身协议版本、MAC、固件与型号；手机发出的 182 字节能力清单（`sid=1, cid=0x64`，`PermissionProto$Permission`）仅表示云端服务权限（如 `SLEEP_SERVICE=0x2`、`WATCH_FACE=0x5`、`WALLET_DEVICE_WALLET=0x11`、`HEALTH_AI_AGENT=0x14` 等 18 项）。实测强行改写 `SLEEP_SERVICE` 权限位（182B → 185B）对手表行为无任何影响。
+3. **关键 Protobuf 结构与 `sid/cid` 对照**
+
+   `FitnessProto$SleepModelSetting` 字段：`1=time`、`2=accordRestSwitch`、**`3=startNow`（存在且为 1 表示开启，缺失表示关闭）**、`4=stateSync`、`5=stateSyncTime`。
+
+   | `sid` | `cid` | 说明 |
+   |---|---|---|
+   | 5 | `0x0c` (12) | 心率历史请求 / 回包 |
+   | 5 | `0x20` (32) | `SleepStateChangeNotify` 生理睡眠变更（`f1=startTime`，`f3`: `1=入睡 / 2=退出`） |
+   | 5 | `0x49` / `0xcc` | 读睡眠设置（`0xcc` 为 MCU 变体；仅建连首次完整返回 `f3`） |
+   | 5 | `0x4a` / `0xcd` | 写睡眠设置 |
+   | 5 | `0x4f` / `0xd1` | 设备上报睡眠设置 |
+   | 10 | `0x18` (24) | 手表端点击「关闭闹钟」 |
+   | 10 | `0x19` (25) | 手表端点击「稍后提醒」 |
+   | 1 | `0x64` / `0x6e` / `0xa8` | 功能权限清单 / 手机 DND 能力查询 / 手机 DND 状态同步 |
+
+---
+
+## 排查与调试
+
+### 检查 Hook 是否生效
 
 ```bash
-adb shell cmd notification allow_dnd dev.watchtap
+adb shell su -c "lspctl hook-debug enable"
+# 重启 OPPO 健康 / 时钟后查看，eq=true 表示真正生效
+adb shell su -c "lspctl hook-debug dump"
 ```
 
-或：设置 → 通知 → 勿扰权限访问 → 勾选 WatchTap
+### 查看日志与抓包
 
-UI 首屏会显示红色提示条，点它直接跳到授权页。
+```bash
+# 实时 logcat（部分 HyperOS 设备限制读取，以文件为准）
+adb logcat -s WatchTap
 
-### 完整链路
+# 闹钟联动与发送通道诊断日志
+adb shell cat /sdcard/Android/data/com.heytap.health/files/alarmlink.log
 
-```
-手表进入睡眠模式
-  ↓
-SleepModeManager.onReceiveDeviceSleepModeData  startNow=true
-  ↓
-State.setSleepMode(1, ts, fromPush=true)
-  ↓
-State.autoDnd(true) ─── ContentResolver.call ──→ StateStore
-                                                    ↓
-                                              Dnd.set(ctx, true)
-                                                    ↓
-                                     setInterruptionFilter(FILTER_ALARMS)
-                                                    ↓
-                                              zen_mode = 3
+# 离线抓包目录（需开启「报文采集」）
+adb pull /sdcard/Android/data/com.heytap.health/files/capture/
 ```
 
-不依赖 OPPO 健康的任何 ColorOS 代码路径。
+### 常用调试广播
 
-## 三、逆向过程（重要结论）
+```bash
+# 模拟一次手机闹钟推送到手表（不响铃）
+adb shell am broadcast -a dev.watchtap.DEBUG_ALARM --el t $(date +%s%3N) -p com.heytap.health
 
-以下都是实测得出，不是推测。
-
-### 手表不发睡眠模式切换事件
-
-清空日志 → 手表切换睡眠模式 → 35 秒：
-
+# 单独测试自动化通知（不触发闹钟）
+adb shell am broadcast -a dev.watchtap.DEBUG_NOTIFY --es state on -p com.heytap.health
 ```
-收到: 4 条（全是 sid=2 设备心跳）
-发送: 0 条
-```
-
-**手表和手机在睡眠模式切换时完全没有通信。**
-
-App 只在两个时机主动读手表状态：
-- 设备连接建立
-- 睡眠设置项变更
-
-没有周期性轮询。
-
-### 手表不关心手机是不是 ColorOS
-
-抓取握手包（`sid=1 cid=0x7`，325 字节）后发现，内容包括：
-
-```
-f1  = "bt_1.0"                    协议版本
-f3  = "device_version_1"
-f5  = 手表 MAC
-f7  = "OWW251_11_A.265_d784fa8b"  手表固件
-f10 = "OWW251"                    手表型号
-f14 = "OPPO"                      手表品牌
-```
-
-**全是手表描述自己，手机没有任何回传品牌信息的包。**
-全表搜索 `xiaomi` / `coloros` / `oppo` / `oplus` / `rom` / `brand`：零命中。
-
-手机发出的 182 字节能力清单（`sid=1 cid=0x64`）是**功能权限列表**，与手机系统无关：
-
-```protobuf
-Permission { repeated FeatureItem features = 1; }
-FeatureItem { FeaturesType featureType = 1; repeated PermissionItem permissions = 2; }
-PermissionItem { int permission = 1; int status = 2; }
-```
-
-18 个功能的枚举对照（`PermissionProto$Permission$FeaturesType`）：
-
-| 值 | 枚举 | 含义 |
-|---|---|---|
-| 0x0 | `PIC_SHARE` | 图片分享 |
-| 0x1 | `STEP_RANKING` | 步数排行 |
-| 0x2 | `SLEEP_SERVICE` | 睡眠服务 |
-| 0x3 | `FAMILY_HEALTH` | 家庭健康 |
-| 0x4 | `RUN` | 跑步 |
-| 0x5 | `WATCH_FACE` | 表盘 |
-| 0x6 | `APP_CACHE` | 应用缓存 |
-| 0x7 | `DEVICE_PAIR` | 设备配对 |
-| 0x8 | `DEVICE_CALL` | 设备通话 |
-| 0x9 | `E_SIM` | eSIM |
-| 0xa | `DEVICE_SCHEDULE` | 设备日程 |
-| 0xb | `WATCH_SOS_CALL` | 手表 SOS |
-| 0xc | `DEVICE_A_GPS` | AGPS |
-| 0xd | `MUSIC_MANAGEMENT` | 音乐管理 |
-| 0xe | `QUERY_DEVICE` | 查询设备 |
-| 0x11 | `WALLET_DEVICE_WALLET` | 设备钱包 |
-| 0x12 | `COMMUNITY` | 社区 |
-| 0x13 | `HEALTH_ARCHIVES` | 健康档案 |
-| 0x14 | `HEALTH_AI_AGENT` | 健康助手 |
-| 0x15 | `DOCTOR` | 问诊 |
-| 0x16 | `OAF_WIFI_P2P` | WiFi P2P |
-
-这份清单表达的是「这台手机上的 OPPO 健康允许手表使用哪些**云端服务**」，与 ROM 无关。
-
-### 改写能力位无效
-
-曾尝试把 `SLEEP_SERVICE` 的 `status` 从默认 0 补成 1：
-
-```
-改前: 0a06 0802 1202 0805          → type=2, perms=[{permission=5}]
-改后: 0a09 0802 1205 0805 1001     → type=2, perms=[{permission=5, status=1}]
-```
-
-改写成功（包长 182 → 185 字节），但**手表行为没有任何变化**：
-- `cid=0x20`（睡眠状态变更通知）依然 0 条
-- 对 `cid=0xcc` 读请求依然只回时间戳
-
-### 手表对读请求的响应
-
-```
-发送 cid=0xcc 请求 4 次，只回 2 次
-回包: sid=5 cid=0xcc len=6 hex=089cc888d706
-                            └ 只有 field1 = 时间戳，没有 field3(startNow)
-```
-
-完整状态（带 `field3`）只在**连接建立后的首次**返回。
 
 ---
 
-## 四、关键数据结构
+## 从源码构建
 
-### SleepModelSetting（`FitnessProto$SleepModelSetting`）
+### 方式 A：命令行直接构建（无需 Gradle，推荐）
 
-| 字段 | 编号 | 说明 |
-|---|---|---|
-| `time` | 1 | 秒级时间戳 |
-| `accordRestSwitch` | 2 | 作息联动 |
-| **`startNow`** | **3** | **睡眠模式当前是否开启** |
-| `stateSync` | 4 | 联动免打扰开关 |
-| `stateSyncTime` | 5 | 开关更新时间 |
+依赖 JDK 17+、`android-35/android.jar`、Android `build-tools`（35.x）及 `io.github.libxposed:api:102.0.0`（从 `.aar` 解出 `classes.jar`）：
 
-**判据**：payload 里 `field3` 存在且为 1 → 睡眠模式开启；字段缺失 → 关闭。
+```bash
+export JAVA_HOME=/path/to/jdk17
+export PATH="$JAVA_HOME/bin:$PATH"
+export ANDROID_JAR=/path/to/android-35/android.jar
+export API_JAR=/path/to/libxposed-api-102/classes.jar
+export BUILD_TOOLS=/path/to/build-tools/35.0.1
 
-```
-08c8ad88d706 1801   → startNow=1  开启
-08fdae88d706        → 无 field3   关闭
+./build_apk.sh release
+# 产物：build/watchtap-release.apk（约 81KB）
 ```
 
-### 相关 cid
+> 若根目录存在 `watchtap.jks` 会直接使用该签名；否则脚本会自动生成测试用自签名 keystore（位于 `.gitignore`，不入库）。
 
-| sid | cid | 说明 |
-|---|---|---|
-| 5 | `0x49` / `0xcc` | 读睡眠设置（`0xcc` 为 MCU 变体） |
-| 5 | `0x4a` / `0xcd` | 写睡眠设置 |
-| 5 | `0x4f` / `0xd1` | 设备上报睡眠设置 |
-| 5 | `0x20` | `SleepStateChangeNotify` 睡眠状态变更（实测从未出现） |
-| 1 | `0x64` | 功能权限清单 |
-| 1 | `0x6e` | 手机是否支持 DND |
-| 1 | `0xa8` | 通知设备手机 DND 变化 |
-
----
-
-## 五、构建
-
-### 方式 A：Gradle
+### 方式 B：Gradle
 
 ```bash
 export ANDROID_HOME=/path/to/android-sdk   # 需 compileSdk 35
 ./gradlew :app:assembleRelease
 ```
 
-### 方式 B：命令行（无需 Gradle）
-
-```bash
-export JAVA_HOME=/path/to/jdk17
-export ANDROID_JAR=/path/to/android-35/android.jar
-export API_JAR=/path/to/libxposed-api-102/classes.jar
-export BUILD_TOOLS=/path/to/build-tools/35.0.0
-
-./build_apk.sh release
-```
-
-实测环境：
-- JDK 17.0.21
-- `android-35/android.jar`（Android 15 platform）
-- build-tools 35.0.1
-- `io.github.libxposed:api:102.0.0`（注意发布的是 `.aar`，需解出 `classes.jar`）
-
-产物：约 21KB 的已签名 APK。
-
 ---
 
-## 六、安装
+## 项目结构
 
-```bash
-adb install -r watchtap-release.apk
-```
-
-### 启用（两种方式）
-
-**GUI**：LSPosed 管理器 → 模块 → 启用 WatchTap → 勾选作用域 `com.heytap.health` → 重启手机
-
-**命令行**：
-
-```bash
-adb shell su -c "lspctl module enable --user=0 dev.watchtap"
-adb shell su -c "lspctl scope add --user=0 dev.watchtap com.heytap.health"
-```
-
-> `lspctl` 是 LSPosed 自带的调试 CLI，位于
-> `/data/adb/modules/zygisk_lsposed/lspctl`。它还提供
-> `hook-debug enable` / `hook-debug dump`，可以查看每个 hook 的实际状态
-> （`hooked=xxx eq=true` 表示生效），排查"模块没生效"非常有用。
-
-### 开启联动
-
-装好重启后：
-
-1. 打开 OPPO 健康
-2. 进入 **设备 → 睡眠设置**
-3. 打开 **「睡眠模式联动手机免打扰」**（这个开关是 hook 1 让它出现的）
-4. 手表进入睡眠模式，手机应自动开启免打扰
-
-验证：
-
-```bash
-adb shell settings get global zen_mode   # 0=关, 2=免打扰
-```
-
----
-
-## 七、排查
-
-### 确认 hook 装上
-
-LSPosed 自带调试 CLI：
-
-```bash
-adb shell su -c "lspctl hook-debug enable"
-# 重启目标应用后
-adb shell su -c "lspctl hook-debug dump"
-```
-
-输出里每个 hook 会显示：
-
-```
-void com.heytap.health.devicemanager.btclient.BTClient.onMessageReceived(...)
-  hooked=0xd3e65ef0 backup=0x700f4ef020
-  expectedEntryPoint=0xd08850f0 realEntryPoint=0xd08850f0 eq=true
-```
-
-`eq=true` 才算真正生效。
-
-### 看实时日志
-
-```bash
-adb logcat -s WatchTap
-```
-
-关注这些前缀：
-
-| 前缀 | 含义 |
-|---|---|
-| `hooked ...` | hook 安装成功 |
-| `SLEEPMODE` | 睡眠模式变化 |
-| `SLEEPSTATE` | 生理睡眠变化 |
-| `AUTO: dnd` | 自动联动执行结果 |
-| `STATE:` | 状态过滤（忽略过期值） |
-
-### 状态不更新
-
-1. 检查 UI 上「模块最后更新」时间——如果很久没变，说明 hook 进程没数据
-2. `lspctl hook-debug dump` 确认 hook 状态
-3. 确认作用域包含 `com.heytap.health`
-
-## 八、已知限制
-
-1. **手表不发状态变更事件**
-
-   实测：清空日志 → 手表切换睡眠模式 → 35 秒内收到 4 条消息（全是 `sid=2` 设备心跳），发送 0 条。
-
-   手表固件不会主动通知手机。手机只在两个时机能读到状态：
-   - 与手表建立连接后
-   - App 内部设置项变化时
-
-   因此从手表切换睡眠模式时，模块可能收不到事件，联动不会立即触发。
-   **这是手表行为，模块无法改变。**
-
-2. **勿扰权限需手动授予**
-
-   `ACCESS_NOTIFICATION_POLICY` 是特殊权限，无法通过安装自动获得。
-   未授权时 UI 顶部会显示红色提示条。
-
-3. **UI 数据依赖 hook 进程存活**
-
-   OPPO 健康被系统杀掉后，状态停止更新。UI 上「模块最后更新」会显示时间差。
-
-4. **仅测试于 OPPO Watch X2 + HyperOS 4.0（Android 17）+ LSPosed 2.2.1**。
-
-5. **心率解析基于实测包结构**，不同固件版本可能不同。若心率一直显示 `--`，
-   用抓包功能看 `sid` 与 `len`，再对照 `Main.parseHeartRate()` 调整。
-
----
-
-## 九、项目结构
-
-```
-watchtap/
-├── app/src/main/
-│   ├── AndroidManifest.xml          Activity + Provider + 勿扰权限
-│   ├── java/dev/watchtap/
-│   │   ├── Main.java                Xposed 入口：4 个采集 hook
-│   │   ├── State.java               hook 侧状态缓存 + 上报 + 自动联动
-│   │   ├── StateStore.java          ContentProvider，跨进程通道
-│   │   ├── Dnd.java                 勿扰读写（模块自己控制）
-│   │   └── MainActivity.java        UI：4 卡片 + 每秒刷新
-│   ├── res/values/strings.xml
-│   └── resources/META-INF/xposed/
-│       ├── java_init.list           入口类声明
-│       ├── module.prop              minApiVersion=102
-│       └── scope.list               com.heytap.health
-├── build_apk.sh                     命令行构建脚本
-├── build.gradle / settings.gradle
+```text
+WatchTap/
+├── app/
+│   ├── build.gradle
+│   └── src/main/
+│       ├── AndroidManifest.xml          # Activity、StateStore Provider 与权限声明
+│       ├── java/dev/watchtap/
+│       │   ├── Main.java                # libxposed 入口：睡眠模式/生理睡眠/全量消息 Hook
+│       │   ├── SwitchFixer.java         # 联动开关可见性与 ROM 版本伪装
+│       │   ├── AlarmLink.java           # 手机闹钟 ↔ 手表联动及收发旁路拦截
+│       │   ├── ClockChannel.java        # 系统时钟进程注入：响铃上报、原生关闭/推迟
+│       │   ├── MiFitnessAlarm.java      # 小米运动健康通道实验性兼容代码
+│       │   ├── HealthTx.java            # 复用 OPPO 健康发送通道主动发包
+│       │   ├── HeartRate.java           # 心率按需拉取与 Protobuf 解析
+│       │   ├── Capture.java             # 离线报文按日采集与 32MB 切分
+│       │   ├── State.java               # Hook 侧状态缓存、基线恢复与联动触发
+│       │   ├── StateStore.java          # 模块侧 ContentProvider（跨进程状态/日志/勿扰）
+│       │   ├── Dnd.java                 # 标准 + 反射三路径勿扰写入与诊断
+│       │   ├── DirectDnd.java           # 宿主进程内直控勿扰（不依赖模块进程存活）
+│       │   ├── WatchNotify.java         # 睡眠模式低打扰自动化通知
+│       │   ├── MainActivity.java        # 三页原生 UI（总览 / 联动 / 工具）
+│       │   ├── WatchUi.java             # 深色主题样式与原生绘制图标工具
+│       │   ├── UpdateChecker.java       # GitHub Releases 更新检查
+│       │   ├── Prefs.java / ProviderPrefs.java / HookPrefsChannel.java / HookPrefsProvider.java
+│       │   ├── Logs.java                # 三通道日志（logcat / 文件 / UI 缓冲）
+│       │   └── Root.java                # Root 命令执行与环境探测
+│       ├── res/values/                  # 字符串与暗色主题配置
+│       └── resources/META-INF/xposed/   # java_init.list / module.prop (API 102) / scope.list
+├── scripts/probe-alarm.sh               # 闹钟联调辅助脚本
+├── build_apk.sh                         # 无 Gradle 命令行构建脚本
 └── README.md
 ```
 
-## 十、免责声明
+---
 
-本项目仅供**个人设备上的学习研究**。
+## 已知限制与免责声明
 
-- 修改 system_server / hook 系统应用可能影响设备稳定性
-- 修改 `Build` 相关值可能影响其他应用，请仅在必要时使用
-- 请自行承担使用风险
+### 已知限制
+
+1. **手表端手动切换睡眠模式可能无实时通知**：由手表固件行为决定，模块无法让手表主动发包；仅在建连或状态上报时触发联动。
+2. **勿扰权限需手动授予**：`ACCESS_NOTIFICATION_POLICY` 为系统特殊权限，安装后需手动开启。
+3. **依赖 OPPO 健康进程存活**：若系统杀掉 OPPO 健康后台进程，实时状态与闹钟转发会暂停。
+4. **心率解析依赖实测协议**：不同手表固件版本报文格式若变化，可开启「报文采集」核对 `sid=5, cid=12` 后调整 [HeartRate.java](app/src/main/java/dev/watchtap/HeartRate.java)。
+
+### 免责声明
+
+本项目仅供**个人设备上的学习与研究**。Hook 系统时钟与第三方应用可能影响设备稳定性，请自行评估并承担使用风险。
 
 ---
 
 ## License
 
 MIT
-
----
-
-## 适配记录：OPPO 健康 6.10.15（v2.20.1）
-
-本构建基于 **v2.20.0** 源码（main HEAD `eacbbd0`），只改两个文件，
-其余功能（勿扰写入、开关修复通道、更新检查、通知、日志/历史等）原样保留。
-**已在 HyperOS 真机验证通过**，适配目标为 OPPO 健康 **6.10.15**（构建号 `9e2a81e`）。
-
-### 改动一：Main.java —— 三个采集点
-
-| 采集点 | v2.20.0 原目标 | 6.10.15 实际位置 |
-|---|---|---|
-| 手表睡眠模式 | `device.sleep.SleepModeManager#onReceiveDeviceSleepModeData` | **`device.sleep.n#c(SleepModelSettings)`**（类 `n` 的 TAG 字段仍是 "SleepModeManager"） |
-| 生理睡眠 | `...sporthealth.repository.SleepStateRepository$Companion#reportSleepState` | 该包整体删除 → 解析报文 **cid=0x20**（`FitnessProto$SleepStateChangeNotify`：f1=startTime、f3=state） |
-| 全量报文 | `...btclient.BTClient#onMessageReceived` | **`xs.e#onMessageReceived`**（线程池 tag 仍是 "BTClient"，`(sid,cid)=(-1,-1)` 通配注册）+ 兜底 `LM3Message$mMessageCallback$1#onMessageEvent` |
-
-### 改动二：SwitchFixer.java —— 开关可见性
-
-| 项 | v2.20.0 | 6.10.15 |
-|---|---|---|
-| ROM 版本 | `SystemUtils#getRomVersionCode()` | `com.heytap.health.base.app.v#g()I` |
-| 可见性判据 | （无） | `SleepDataServiceImpl#D0()Z` = `k0.b() && SDK>=30 && v.g()>0` |
-
-`D0()` 全 APK 只有 1 个 UI 调用点，比 `v.g()`（12 处调用）精准，因此优先 hook `D0()`，
-同时保留 `v.g()` 兼容。两者都受运行时开关 `State.fixSwitchEnabled()` 控制。
-
-### 兼容性
-
-采集点改为「候选类名 + 参数类型特征匹配 + 报文实例去重」，
-旧版本 OPPO 健康仍然可用（自动回退旧类名）。
-
-### 构建与签名
-
-```bash
-export JAVA_HOME=<JDK21>
-export ANDROID_JAR=<android-35>/android.jar
-export API_JAR=<libxposed api 102>/classes.jar
-export BUILD_TOOLS=<build-tools>
-./build_apk.sh release     # → build/watchtap-release.apk
-```
-
-签名沿用仓库统一的 `watchtap.jks`（证书 SHA-256 `e9f5acff766040b1…`），与 v2.20.0
-及历史版本一致，**可直接覆盖安装**，无需卸载。
-
----
-
-## 手机闹钟联动（v2.20.3 新增）
-
-### 背景：原版只认 ColorOS 闹钟
-
-```
-ColorOS 闹钟 App
-  └─ 广播 com.coloros.platformalarmclock.platform.awaken_clock_action
-       └─ PlatformClockBroadcastReceiver
-            └─ j5.c（PlatformClockManager）bindService → com.coloros.alarmclock
-                 └─ AIDL IClockUpdateAidlInterface#alarmClockRing(PlatformClockInfo)
-                      └─ com.heytap.wearable.watch.clock.manager.d#alarmClockRing  ← 下发手表
-```
-HyperOS 上没有 `com.coloros.alarmclock`，第一步就断，整条链路失效。
-
-### 本模块的做法（AlarmLink）
-
-1. `AlarmManager.getNextAlarmClock()` 读出手机真实闹钟（宿主 App 有 SCHEDULE_EXACT_ALARM）
-2. 用 `setAlarmClock()` 在同一时刻排一个「代理闹钟」（精确、无窗口）
-3. 代理闹钟到点 → 构造 `PlatformClockInfo`（时间 / 标签 / `mIsGarbAlarm=false` / `snoozeTime=5`）
-   → 反射调用 App 自己的 `d#alarmClockRing()`，由 App 用它自己的加密通道发给手表
-4. 手表回传动作（实测报文）：
-   - `sid=10 cid=24` = 关闭 → 取消代理闹钟 + 发通知提醒手动关手机闹钟
-   - `sid=10 cid=25` = 稍后提醒（固定 5 分钟）→ 重排代理闹钟
-
-> 为什么必须注入而不是用接口：ColorOS 的 AIDL 服务在 HyperOS 不存在；广播被签名级权限
-> `com.coloros.alarmclock.permission.ACCESS_CLOCK_RECEIVER_PLATFORM` 挡住；
-> App 的闹钟组件未导出；OPPO linkservice SDK 没有闹钟 API，且 `MessageEvent`
-> 的 `mEncryptOption` 说明报文是加密的，第三方无法自行构造。
-
-### 调试
-
-```bash
-# 手动触发一次「手机闹钟」（不响铃）
-adb shell am broadcast -a dev.watchtap.DEBUG_ALARM --el t $(date +%s%3N) -p com.heytap.health
-# 诊断日志（宿主 App 自己目录，不需要 root）
-adb shell su -c 'cat /sdcard/Android/data/com.heytap.health/files/alarmlink.log'
-```
-
-开关：`Prefs.K_ALARM_LINK`（`alarmLink`，默认开启）。
-
-### 稍后提醒（v2.20.5）
-
-手表点「稍后提醒」时，手机闹钟会**真正推后 5 分钟**：
-
-1. 若响铃界面存在 → 直接调它的 `onSnooze()`（与用户手点一致）
-2. 界面不存在（解锁状态只出通知）→ 用时钟自己的 `HandleSetAlarmActivity` + `SKIP_UI`
-   排一个 5 分钟后的闹钟，然后关掉当前响铃
-
-实测：08:10 响铃 → 手表稍后 → `scheduled +5min alarm at 8:15` → `stopAlarmKlaxon ok`
-→ AlarmManager 出现 `triggerTime=...08:15:00`，到点确实再次响铃。
-
-### 已知限制
-
-- 关闭/稍后由**系统时钟进程**内完成（模块注入 `com.android.deskclock`）：
-  取 `AlarmService.onStartCommand` 里 `intent.extra.alarm_raw` 解析出的 Alarm，
-  调 `AlarmHelper.stopAlarmKlaxon()` + `clearAlarmAlertNotification()` +
-  `tryDeleteOneshotAlarm()` + `stopService()`，实测闹钟服务计数 3 → 0，铃声停止
-- 为什么不用小米运动健康：其 console 通道虽能关闹钟，但装上后会接管响铃（手机不再本机响），
-  且时钟里 `HEALTH_PKG_NAME` 写死 `com.mi.health`，OPPO 健康无法顶替
-- 新增作用域 `com.android.deskclock`，**升级后需重启一次设备**才会生效

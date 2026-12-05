@@ -23,7 +23,7 @@ cd "$(dirname "$0")"
 ROOT="$(pwd)"
 OUT="$ROOT/build"
 APP=app/src/main
-PKG="dev.zenlink"
+PKG="dev.watchtap"
 MIN_SDK=31
 TARGET_SDK="${TARGET_SDK:-34}"
 
@@ -39,7 +39,7 @@ echo "==> 1/7 生成 R.java + 编译资源 (aapt2)"
   --java "$OUT/gen" \
   --min-sdk-version "$MIN_SDK" \
   --target-sdk-version "$TARGET_SDK" \
-  --version-code 38 --version-name "2.23.0" \
+  --version-code 39 --version-name "2.24.0" \
   "$OUT/res.zip"
 echo "    base.apk 已生成（含 resources.arsc）"
 
